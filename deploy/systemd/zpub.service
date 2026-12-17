@@ -1,0 +1,39 @@
+[Unit]
+Description=zpub Serialized Atomic Frontend Publisher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zops
+Group=zops
+WorkingDirectory=/var/lib/zpub
+# Environment overrides (optional):
+#   ZPUB_ROOT=/var/lib/zpub
+#   ZPUB_SRC=/var/lib/zpub/src
+#   ZPUB_TMP=/var/lib/zpub/tmp
+#   ZPUB_WEB=/srv/www
+#   ZPUB_NODE=/usr/local/bin/node
+#   ZPUB_TSC_REL=@typescript/typescript-linux-arm64/lib/tsc
+#   ZPUB_WRAPPER_USER=zpub-sandbox
+#   ZPUB_WRAPPER_BIN=/usr/local/libexec/zpub-wrap
+#   ZPUB_HEALTH_URL=http://127.0.0.1:8081/healthz
+#   ZPUB_PUBLIC_BASE=https://example.com/app
+#   ZPUB_REQUIRED_FILES=main.tsx,gull.svg
+EnvironmentFile=-/etc/zops/zpub.env
+ExecStart=/usr/local/bin/zpub --root /var/lib/zpub --src /var/lib/zpub/src --tmp /var/lib/zpub/tmp --web /srv/www
+Restart=always
+RestartSec=3
+
+# Hardening (note: omit NoNewPrivileges=true if using sudo sandbox wrapper)
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/zpub /srv/www
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

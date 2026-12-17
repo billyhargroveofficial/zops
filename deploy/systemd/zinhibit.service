@@ -1,0 +1,22 @@
+[Unit]
+Description=zinhibit Lightweight systemd Sleep Inhibitor Daemon
+After=systemd-logind.service
+
+[Service]
+Type=simple
+# Environment overrides (optional):
+#   ZINHIBIT_CONFIG=/etc/sleep-inhibitor.conf
+#   ZINHIBIT_PLUGIN_DIR=/usr/share/sleep-inhibitor/plugins
+EnvironmentFile=-/etc/zops/zinhibit.env
+ExecStart=/usr/local/bin/zinhibit --config /etc/sleep-inhibitor.conf
+Restart=always
+RestartSec=5
+
+# Hardening
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target
