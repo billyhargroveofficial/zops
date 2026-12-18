@@ -1455,37 +1455,15 @@ fn httpProbe(
         fail.setFmt(allocator, "Неверный URL проверки {s}", .{url});
         return error.VerifyFailed;
     };
-    const protocol = std.http.Client.Protocol.fromUri(uri) orelse {
+    if (std.http.Client.Protocol.fromUri(uri) == null) {
         fail.setFmt(allocator, "Неверный URL проверки {s}", .{url});
         return error.VerifyFailed;
-    };
-    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host_name = uri.getHost(&host_buf) catch {
-        fail.setFmt(allocator, "Неверный URL проверки {s}", .{url});
-        return error.VerifyFailed;
-    };
-    const default_port: u16 = switch (protocol) {
-        .tls => 443,
-        .plain => 80,
-    };
-    const port = uri.port orelse default_port;
-
-    const conn = client.connectTcpOptions(.{
-        .host = host_name,
-        .port = port,
-        .protocol = protocol,
-        .timeout = .{ .duration = .{ .raw = .fromSeconds(timeout_sec), .clock = .awake } },
-    }) catch |err| {
-        fail.setFmt(allocator, "Ошибка соединения {s}: {s}", .{ display_path, @errorName(err) });
-        return error.VerifyFailed;
-    };
-    setSocketTimeouts(conn.stream_writer.stream.socket.handle, timeout_sec);
+    }
 
     const extra_headers = [_]std.http.Header{
         .{ .name = "Cache-Control", .value = "no-cache" },
     };
     var req = client.request(method, uri, .{
-        .connection = conn,
         .keep_alive = false,
         .redirect_behavior = .not_allowed,
         .headers = .{
@@ -1493,17 +1471,28 @@ fn httpProbe(
         },
         .extra_headers = &extra_headers,
     }) catch |err| {
-        conn.closing = true;
-        client.connection_pool.release(conn, client.io);
-        fail.setFmt(allocator, "Ошибка запроса {s}: {s}", .{ display_path, @errorName(err) });
+        fail.setFmt(allocator, "Ошибка соединения {s}: {s}", .{ display_path, @errorName(err) });
         return error.VerifyFailed;
     };
     defer req.deinit();
 
-    req.sendBodiless() catch |err| {
-        fail.setFmt(allocator, "Ошибка отправки {s}: {s}", .{ display_path, @errorName(err) });
-        return error.VerifyFailed;
-    };
+    if (req.connection) |conn| {
+        conn.closing = true;
+        setSocketTimeouts(conn.stream_writer.stream.socket.handle, timeout_sec);
+    }
+
+    if (method.requestHasBody()) {
+        var empty_body: [0]u8 = .{};
+        req.sendBodyComplete(&empty_body) catch |err| {
+            fail.setFmt(allocator, "Ошибка отправки {s}: {s}", .{ display_path, @errorName(err) });
+            return error.VerifyFailed;
+        };
+    } else {
+        req.sendBodiless() catch |err| {
+            fail.setFmt(allocator, "Ошибка отправки {s}: {s}", .{ display_path, @errorName(err) });
+            return error.VerifyFailed;
+        };
+    }
 
     var redirect_buf: [2048]u8 = undefined;
     var resp = req.receiveHead(&redirect_buf) catch |err| {
@@ -1564,7 +1553,7 @@ fn verifySite(
     }
 
     if (cfg.public_base.len > 0) {
-        const base = cfg.public_base;
+        const base = std.mem.trimEnd(u8, cfg.public_base, "/");
         const base_uri = std.Uri.parse(base) catch {
             fail.setFmt(allocator, "Неверный URL проверки {s}", .{base});
             return error.VerifyFailed;
@@ -2116,4 +2105,82 @@ test "state.json serialization and crash recovery restores pending index" {
     var parsed = try parseStateJson(alloc, state_raw);
     defer parsed.deinit();
     try std.testing.expect(parsed.value.pending == null);
+}
+
+test "verifySite probes GET healthz, GET index, POST api, and GET assets without panicking" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const index_html =
+        \\<!doctype html><html><head>
+        \\<script type="module" src="./assets/index-abcdef12.js"></script>
+        \\</head><body>ok</body></html>
+    ;
+    const asset_js = "console.log('ok');";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "web/assets");
+    var web_dir = try tmp.dir.openDir(io, "web", .{});
+    defer web_dir.close(io);
+    try web_dir.writeFile(io, .{ .sub_path = "assets/index-abcdef12.js", .data = asset_js });
+
+    const listen_addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var server = try listen_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const ServerCtx = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        index_body: []const u8,
+        asset_body: []const u8,
+    };
+    var ctx: ServerCtx = .{
+        .srv = &server,
+        .io = io,
+        .index_body = index_html,
+        .asset_body = asset_js,
+    };
+
+    const server_thread = try std.Thread.spawn(.{}, struct {
+        fn run(c: *ServerCtx) void {
+            for (0..4) |_| {
+                const stream = c.srv.accept(c.io) catch return;
+                defer stream.close(c.io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var sr = stream.reader(c.io, &rbuf);
+                var sw = stream.writer(c.io, &wbuf);
+                var hs = std.http.Server.init(&sr.interface, &sw.interface);
+                var req = hs.receiveHead() catch return;
+                if (req.head.method == .GET and std.mem.eql(u8, req.head.target, "/healthz")) {
+                    req.respond("", .{ .status = .no_content, .keep_alive = false }) catch return;
+                } else if (req.head.method == .GET and std.mem.eql(u8, req.head.target, "/app/")) {
+                    req.respond(c.index_body, .{ .status = .ok, .keep_alive = false }) catch return;
+                } else if (req.head.method == .POST and std.mem.eql(u8, req.head.target, "/app/api")) {
+                    req.respond("{\"error\":\"unauthorized\"}", .{ .status = .unauthorized, .keep_alive = false }) catch return;
+                } else if (req.head.method == .GET and std.mem.eql(u8, req.head.target, "/app/assets/index-abcdef12.js")) {
+                    req.respond(c.asset_body, .{ .status = .ok, .keep_alive = false }) catch return;
+                } else {
+                    req.respond("not found", .{ .status = .not_found, .keep_alive = false }) catch return;
+                }
+            }
+        }
+    }.run, .{&ctx});
+    defer server_thread.join();
+
+    const health_url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/healthz", .{port});
+    defer alloc.free(health_url);
+    const public_base = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/app", .{port});
+    defer alloc.free(public_base);
+
+    const cfg: Config = .{
+        .health_url = health_url,
+        .public_base = public_base,
+    };
+    var fail: Failure = .{};
+    defer fail.deinit(alloc);
+
+    try verifySite(alloc, io, &cfg, web_dir, index_html, &fail);
 }
